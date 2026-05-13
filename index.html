@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Voxel Fire</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0a0a0f; overflow: hidden; font-family: 'Courier New', monospace; }
+  canvas { display: block; }
+  #ui {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    background: rgba(0,0,0,0.6);
+    border: 1px solid rgba(255,120,20,0.3);
+    border-radius: 12px;
+    padding: 12px 24px;
+    color: rgba(255,180,80,0.8);
+    font-size: 12px;
+    letter-spacing: 0.1em;
+    backdrop-filter: blur(8px);
+  }
+  .sep { color: rgba(255,120,20,0.3); }
+  label { cursor: pointer; display: flex; align-items: center; gap: 6px; }
+  input[type=range] {
+    -webkit-appearance: none;
+    width: 80px; height: 3px;
+    background: rgba(255,120,20,0.4);
+    border-radius: 2px;
+    outline: none;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: #ff7820;
+    cursor: pointer;
+  }
+  #title {
+    position: fixed;
+    top: 20px;
+    left: 24px;
+    color: rgba(255,120,20,0.5);
+    font-size: 11px;
+    letter-spacing: 0.25em;
+    text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+<div id="title">VOXEL FIRE — THREE.JS</div>
+<div id="ui">
+  <label>INTENSITY <input type="range" id="intensity" min="0.1" max="1.0" step="0.05" value="0.7"></label>
+  <span class="sep">|</span>
+  <label>WIND <input type="range" id="wind" min="-1" max="1" step="0.05" value="0.15"></label>
+  <span class="sep">|</span>
+  <label>SIZE <input type="range" id="size" min="1" max="4" step="0.5" value="2"></label>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ─── CONFIG ───────────────────────────────────────────────────────────────────
+const GRID_W = 16, GRID_H = 24, GRID_D = 16;
+const VOXEL_SIZE = 0.45;
+const VOXEL_GAP  = 0.02;
+const STEP = VOXEL_SIZE + VOXEL_GAP;
+
+// ─── SCENE SETUP ──────────────────────────────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x0a0a0f, 0.035);
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 200);
+camera.position.set(GRID_W * STEP * 0.9, GRID_H * STEP * 0.55, GRID_D * STEP * 1.1);
+camera.lookAt(GRID_W * STEP * 0.5, GRID_H * STEP * 0.3, GRID_D * STEP * 0.5);
+
+// ─── LIGHTING ─────────────────────────────────────────────────────────────────
+const ambientLight = new THREE.AmbientLight(0x110808, 0.6);
+scene.add(ambientLight);
+
+// Fire glow light — positioned at base center
+const cx = GRID_W * STEP * 0.5;
+const cz = GRID_D * STEP * 0.5;
+const fireLight = new THREE.PointLight(0xff6010, 4.0, 22);
+fireLight.position.set(cx, STEP * 2, cz);
+fireLight.castShadow = true;
+scene.add(fireLight);
+
+const fillLight = new THREE.PointLight(0xff3800, 1.5, 30);
+fillLight.position.set(cx - 3, STEP * 4, cz + 3);
+scene.add(fillLight);
+
+// ─── FLOOR ────────────────────────────────────────────────────────────────────
+const floorGeo = new THREE.PlaneGeometry(80, 80, 20, 20);
+const floorMat = new THREE.MeshStandardMaterial({
+  color: 0x0d0c14,
+  roughness: 0.95,
+  metalness: 0.05,
+});
+const floor = new THREE.Mesh(floorGeo, floorMat);
+floor.rotation.x = -Math.PI / 2;
+floor.position.y = -0.1;
+floor.receiveShadow = true;
+scene.add(floor);
+
+// ─── FIRE SIMULATION ──────────────────────────────────────────────────────────
+// Cellular automata style fire grid
+// heat[x][y][z] ∈ [0,1]
+let heat = [];
+let heatNew = [];
+for (let x = 0; x < GRID_W; x++) {
+  heat[x] = []; heatNew[x] = [];
+  for (let y = 0; y < GRID_H; y++) {
+    heat[x][y] = []; heatNew[x][y] = [];
+    for (let z = 0; z < GRID_D; z++) {
+      heat[x][y][z] = 0;
+      heatNew[x][y][z] = 0;
+    }
+  }
+}
+
+// Seed base row
+function seedBase(intensity) {
+  for (let x = 0; x < GRID_W; x++) {
+    for (let z = 0; z < GRID_D; z++) {
+      heat[x][0][z] = (Math.random() < intensity) ? (0.6 + Math.random() * 0.4) : Math.random() * 0.3 * intensity;
+    }
+  }
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+let windX = 0.15, windZ = 0.0;
+let simIntensity = 0.7;
+
+function stepFire() {
+  // Reseed base
+  seedBase(simIntensity);
+
+  const wx = windX;
+  for (let x = 0; x < GRID_W; x++) {
+    for (let y = 1; y < GRID_H; y++) {
+      for (let z = 0; z < GRID_D; z++) {
+        // Sample below with wind offset
+        const sx = clamp(Math.round(x - wx), 0, GRID_W - 1);
+        const sz = clamp(Math.round(z - windZ), 0, GRID_D - 1);
+
+        // Average from below cell + neighbors
+        let sum = heat[sx][y - 1][sz];
+        let count = 1;
+        if (sx > 0)           { sum += heat[sx-1][y-1][sz]; count++; }
+        if (sx < GRID_W - 1)  { sum += heat[sx+1][y-1][sz]; count++; }
+        if (sz > 0)            { sum += heat[sx][y-1][sz-1]; count++; }
+        if (sz < GRID_D - 1)  { sum += heat[sx][y-1][sz+1]; count++; }
+
+        let avg = sum / count;
+
+        // Cooling: more at top, random turbulence
+        const cooling = (0.06 + 0.10 * (y / GRID_H)) * (0.8 + Math.random() * 0.4);
+        let newHeat = avg - cooling;
+        // Add slight turbulence
+        newHeat += (Math.random() - 0.5) * 0.04 * simIntensity;
+        heatNew[x][y][z] = clamp(newHeat, 0, 1);
+      }
+    }
+  }
+
+  // Swap buffers
+  const tmp = heat; heat = heatNew; heatNew = tmp;
+}
+
+// ─── INSTANCED MESH ───────────────────────────────────────────────────────────
+const TOTAL_VOXELS = GRID_W * GRID_H * GRID_D;
+const geo = new THREE.BoxGeometry(VOXEL_SIZE, VOXEL_SIZE, VOXEL_SIZE);
+
+const mat = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  roughness: 0.55,
+  metalness: 0.0,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  emissive: new THREE.Color(1, 0.3, 0),
+  emissiveIntensity: 0.4,
+});
+
+const mesh = new THREE.InstancedMesh(geo, mat, TOTAL_VOXELS);
+mesh.castShadow = false;
+mesh.receiveShadow = false;
+scene.add(mesh);
+
+const dummy = new THREE.Object3D();
+const colorArr = new Float32Array(TOTAL_VOXELS * 3);
+
+// Pre-compute fire color ramp
+function fireColor(t) {
+  // t: 0=black, 0.15=deep red, 0.4=orange, 0.65=yellow, 0.80=white, 0.88+=blue-white (hottest core)
+  if (t < 0.0) return [0, 0, 0];
+  if (t < 0.15) {
+    const f = t / 0.15;
+    return [f * 0.4, 0, 0];
+  }
+  if (t < 0.40) {
+    const f = (t - 0.15) / 0.25;
+    return [0.4 + f * 0.6, f * 0.15, 0];
+  }
+  if (t < 0.65) {
+    const f = (t - 0.40) / 0.25;
+    return [1.0, 0.15 + f * 0.55, f * 0.05];
+  }
+  if (t < 0.80) {
+    const f = (t - 0.65) / 0.15;
+    return [1.0, 0.70 + f * 0.30, f * 0.60];
+  }
+  if (t < 0.88) {
+    // white-hot transition
+    const f = (t - 0.80) / 0.08;
+    return [1.0, 1.0, 0.60 + f * 0.40];
+  }
+  // hottest core: blue-white (like a gas flame / plasma core)
+  const f = (t - 0.88) / 0.12;
+  return [0.55 + (1 - f) * 0.45, 0.70 + (1 - f) * 0.30, 1.0];
+}
+
+function updateMesh(voxelScale) {
+  let idx = 0;
+  let totalHeat = 0;
+  const baseX = 0, baseZ = 0;
+
+  for (let x = 0; x < GRID_W; x++) {
+    for (let y = 0; y < GRID_H; y++) {
+      for (let z = 0; z < GRID_D; z++) {
+        const h = heat[x][y][z];
+        totalHeat += h;
+
+        if (h > 0.02) {
+          dummy.position.set(
+            baseX + x * STEP,
+            y * STEP,
+            baseZ + z * STEP
+          );
+          const s = voxelScale * (0.7 + h * 0.3);
+          dummy.scale.setScalar(s);
+          dummy.updateMatrix();
+          mesh.setMatrixAt(idx, dummy.matrix);
+
+          const [r, g, b] = fireColor(h);
+          const opacity = clamp(h * 1.5, 0, 1);
+          colorArr[idx * 3]     = r;
+          colorArr[idx * 3 + 1] = g;
+          colorArr[idx * 3 + 2] = b;
+          // encode opacity into blue channel trick — use scale alpha via emissive
+          mesh.setColorAt(idx, new THREE.Color(r * opacity, g * opacity, b * opacity));
+        } else {
+          // Hide by scaling to 0
+          dummy.position.set(0, -999, 0);
+          dummy.scale.setScalar(0);
+          dummy.updateMatrix();
+          mesh.setMatrixAt(idx, dummy.matrix);
+          mesh.setColorAt(idx, new THREE.Color(0, 0, 0));
+        }
+        idx++;
+      }
+    }
+  }
+
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+
+  // Pulse fire light with average heat
+  const avgHeat = totalHeat / (GRID_W * GRID_H * GRID_D);
+  fireLight.intensity = 3 + avgHeat * 5 + Math.sin(Date.now() * 0.008) * 0.5;
+  // Shift hue: orange at low heat → blue-white at peak
+  const hue = avgHeat > 0.7 ? 0.60 : 0.06 - avgHeat * 0.03;
+  const sat = avgHeat > 0.7 ? (1 - (avgHeat - 0.7) / 0.3) : 1.0;
+  fireLight.color.setHSL(hue, sat, 0.65);
+}
+
+// ─── CONTROLS (simple orbit) ──────────────────────────────────────────────────
+let isDragging = false, lastX = 0, lastY = 0;
+let theta = 0.8, phi = 0.5, radius = 18;
+const target = new THREE.Vector3(cx, GRID_H * STEP * 0.3, cz);
+
+function updateCamera() {
+  camera.position.set(
+    target.x + radius * Math.sin(theta) * Math.cos(phi),
+    target.y + radius * Math.sin(phi),
+    target.z + radius * Math.cos(theta) * Math.cos(phi)
+  );
+  camera.lookAt(target);
+}
+updateCamera();
+
+renderer.domElement.addEventListener('mousedown', e => { isDragging = true; lastX = e.clientX; lastY = e.clientY; });
+renderer.domElement.addEventListener('mouseup', () => isDragging = false);
+renderer.domElement.addEventListener('mousemove', e => {
+  if (!isDragging) return;
+  theta -= (e.clientX - lastX) * 0.006;
+  phi = clamp(phi + (e.clientY - lastY) * 0.005, 0.05, 1.4);
+  lastX = e.clientX; lastY = e.clientY;
+  updateCamera();
+});
+renderer.domElement.addEventListener('wheel', e => {
+  radius = clamp(radius + e.deltaY * 0.02, 5, 50);
+  updateCamera();
+});
+
+// Touch
+renderer.domElement.addEventListener('touchstart', e => { isDragging = true; lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; });
+renderer.domElement.addEventListener('touchend', () => isDragging = false);
+renderer.domElement.addEventListener('touchmove', e => {
+  if (!isDragging) return;
+  theta -= (e.touches[0].clientX - lastX) * 0.006;
+  phi = clamp(phi + (e.touches[0].clientY - lastY) * 0.005, 0.05, 1.4);
+  lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+  updateCamera();
+});
+
+// ─── UI CONTROLS ──────────────────────────────────────────────────────────────
+document.getElementById('intensity').addEventListener('input', e => simIntensity = parseFloat(e.target.value));
+document.getElementById('wind').addEventListener('input', e => windX = parseFloat(e.target.value));
+let voxelScale = 2.0;
+document.getElementById('size').addEventListener('input', e => voxelScale = parseFloat(e.target.value));
+
+// ─── RESIZE ───────────────────────────────────────────────────────────────────
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ─── ANIMATE ──────────────────────────────────────────────────────────────────
+let frame = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  frame++;
+
+  // Run sim every other frame for perf
+  if (frame % 2 === 0) stepFire();
+
+  updateMesh(voxelScale);
+
+  // Slow auto-rotate when not dragging
+  if (!isDragging) {
+    theta += 0.0015;
+    updateCamera();
+  }
+
+  renderer.render(scene, camera);
+}
+
+// Init heat
+for (let i = 0; i < 5; i++) seedBase(1.0);
+animate();
+</script>
+</body>
+</html>
